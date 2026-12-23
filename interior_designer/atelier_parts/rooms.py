@@ -13,11 +13,12 @@ SIDE = 640             # 測るときの長い辺（画素）
 LENGTH_LEAST = 0.05    # 線とみる長さの、長い辺に対する割合の下限
 WAYS = 16              # 縁の向きを分ける数
 UPRIGHT = 30           # 縦の線とみる、縦からの傾きの上限（度）
-FIT = 1.5              # 線が点へ向かっているとみる、向きの差（度）
-UPRIGHT_LINES = 12     # 傾きを決めるのに要る、縦の線の本数
-UPRIGHT_SHARE = 0.4    # そのうち 1 つの点へそろう長さの割合。椅子の脚やカーテンはそろわない。0.32 の絵では、傾きの値が測るたびに 4 度動いた
-LEAN_MOST = 4.0        # 部屋の傾きの上限（度）。模型の描いた正しい部屋 8 枚では最大 2.3
+FIT = 3.0              # 線が点へ向かっているとみる、向きの差（度）。手描きの柱と窓は 2 度ほど揺れる
+UPRIGHT_LINES = 15     # 傾きを決めるのに要る、1 つの点へそろう縦の線の本数。部屋でない絵では、髪や服の縁が十数本そろうことがある
+UPRIGHT_SHARE = 0.45   # 縦の線のうち 1 つの点へそろう長さの割合。椅子の脚やカーテンはそろわない
+LEAN_MOST = 4.0        # 部屋の傾きの上限（度）。模型の描いた正しい部屋 8 枚では最大 3.2
 TRIES = 600
+SETTLE = 6             # 点を出し直す回数
 
 
 def lines(light) -> np.ndarray:
@@ -61,14 +62,6 @@ def lines(light) -> np.ndarray:
     return np.array([(*s, *(s + u * n), n) for n, s, u in kept]).reshape(-1, 5) / scale
 
 
-def _miss(found, point):
-    """それぞれの線の向きと、線の真ん中から点（同次座標）への向きの差（度）"""
-    mx, my = (found[:, 0] + found[:, 2]) / 2, (found[:, 1] + found[:, 3]) / 2
-    dx, dy = found[:, 2] - found[:, 0], found[:, 3] - found[:, 1]
-    tx, ty = point[0] - mx * point[2], point[1] - my * point[2]
-    return np.degrees(np.arcsin(np.clip(np.abs(dx * ty - dy * tx) / (np.hypot(dx, dy) * np.hypot(tx, ty) + 1e-9), 0, 1)))
-
-
 def _lean(dx, dy):
     """縦からの傾き（度、-90〜90）"""
     return (np.degrees(np.arctan2(dx, dy)) + 90) % 180 - 90
@@ -80,26 +73,46 @@ def _upright(found, shape):
     up = found[np.abs(_lean(found[:, 2] - found[:, 0], found[:, 3] - found[:, 1])) <= UPRIGHT]
     if len(up) < UPRIGHT_LINES:
         return None, 0.0
-    ends = np.cross(np.c_[up[:, :2], np.ones(len(up))], np.c_[up[:, 2:4], np.ones(len(up))])
+    # 絵の真ん中を原点にし、長い辺の半分を 1 とする
+    half, center, length = max(h, w) / 2, np.array([w / 2, h / 2]), up[:, 4]
+    middle = ((up[:, :2] + up[:, 2:4]) / 2 - center) / half
+    way = (up[:, 2:4] - up[:, :2]) / np.hypot(*(up[:, 2:4] - up[:, :2]).T)[:, None]
+    through = np.c_[-way[:, 1], way[:, 0], way[:, 1] * middle[:, 0] - way[:, 0] * middle[:, 1]]   # 線の式
+
+    def far(points):   # 絵の近くの点は、縦の線の向かう先でない
+        return np.abs(points[:, 1]) > 1.2 * h / half * np.abs(points[:, 2])
+
+    def reach(points):
+        return np.hypot(points[:, :1] - middle[:, 0] * points[:, 2:], points[:, 1:2] - middle[:, 1] * points[:, 2:]) + 1e-9
+
+    def fit(points):   # 点ごと、線ごとの当てはまり（1 は点へまっすぐ向かう線、0 は FIT 度より外れた線）
+        miss = np.degrees(np.arcsin(np.clip(np.abs(points @ through.T) / reach(points), 0, 1)))
+        return np.clip(1 - (miss / FIT) ** 2, 0, 1) ** 2
+
     i, j = np.triu_indices(len(up), 1)
-    chance = up[i, 4] * up[j, 4]
     if len(i) > TRIES:
+        chance = length[i] * length[j]
         pick = np.random.default_rng(0).choice(len(i), TRIES, replace=False, p=chance / chance.sum())
         i, j = i[pick], j[pick]
-    best, share = None, 0.0
-    for point in np.cross(ends[i], ends[j]):
-        size = np.abs(point).max()
-        if size < 1e-9:
-            continue
-        point = point / size
-        if abs(point[1] - h / 2 * point[2]) <= 1.2 * h * abs(point[2]):   # 絵の近くの点は、縦の線の向かう先でない
-            continue
-        got = float(up[_miss(up, point) < FIT, 4].sum() / up[:, 4].sum())
-        if got > share:
-            best, share = point, got
-    if best is None or share < UPRIGHT_SHARE:
+    points = np.cross(through[i], through[j])
+    size = np.abs(points).max(axis=1)
+    points = points[size > 1e-9] / size[size > 1e-9, None]
+    points = points[far(points)]
+    if not len(points):
+        return None, 0.0
+    point = points[[np.argmax(fit(points) @ length)]]
+    # 2 本の線の交点は、その 2 本の揺れだけ外れる。そろう線の全部から点を出し直す
+    for _ in range(SETTLE):
+        weight = fit(point)[0] * length / reach(point)[0] ** 2
+        again = np.linalg.eigh((through * weight[:, None]).T @ through)[1][:, :1].T
+        if not far(again)[0]:
+            break
+        point = again
+    on = fit(point)[0] > 0
+    share = float(length[on].sum() / length.sum())
+    if on.sum() < UPRIGHT_LINES or share < UPRIGHT_SHARE:
         return None, share
-    return float(_lean(best[0] - w / 2 * best[2], best[1] - h / 2 * best[2])), share
+    return float(_lean(point[0, 0], point[0, 1])), share
 
 
 def measure(light) -> dict:

@@ -1,6 +1,7 @@
 """部屋の部品。見下ろした部屋の斜めの柱を崩れにせず、傾いた部屋を見逃さない"""
 import math
 import unittest
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -60,6 +61,27 @@ class RoomsTest(unittest.TestCase):
         wall = np.full((400, 600), 230.0)
         wall[:, 300:] = 120
         self.assertEqual(rooms.check(wall)["flaws"], [])
+
+    def test_a_hand_drawn_room_seen_from_above_is_read(self):
+        # 模型の描いた、見下ろした教室。窓枠と机の脚が 2 度ほど揺れていて、傾きを決められなかった
+        im = Image.open(Path(__file__).parent / "pictures" / "classroom.jpg")
+        got = rooms.check(np.asarray(im, dtype=float))
+        self.assertTrue(got["readable"])
+        self.assertLess(abs(got["lean"]), 2)
+        self.assertEqual(got["flaws"], [])
+        turned = rooms.check(np.asarray(im.rotate(7, Image.BICUBIC).crop((70, 70, 698, 698)), dtype=float))
+        self.assertIn("傾いている", " ".join(turned["flaws"]))
+
+    def test_a_few_lines_that_happen_to_agree_are_not_a_room(self):
+        # 壁も柱も無い絵。髪や服の縁のような 14 本のうち、7 本だけが 10 度傾いてそろう
+        im = Image.new("L", (W, H), 235)
+        d = ImageDraw.Draw(im)
+        for i, lean in enumerate([10] * 7 + [-28, -21, -14, -7, 1, 19, 27]):
+            x, half = 60 + i * 50, 60 if lean == 10 else 45
+            dx, dy = half * math.sin(math.radians(lean)), half * math.cos(math.radians(lean))
+            d.line([x - dx, H / 2 - dy, x + dx, H / 2 + dy], fill=60, width=9)
+        got = rooms.check(np.asarray(im, dtype=float))
+        self.assertEqual(got["flaws"], [], got)
 
 
 if __name__ == "__main__":
